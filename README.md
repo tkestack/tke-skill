@@ -1,89 +1,136 @@
-# TKE Skill for CodeBuddy
+**English** | [中文](README_CN.md)
 
-腾讯云 TKE 容器服务运维 Skill，无需安装 MCP Server，通过 CodeBuddy Skill 机制直接管理 TKE 集群。
+# TKE Skill
 
-## 安装依赖
+Tencent Cloud TKE (Tencent Kubernetes Engine) operations Skill. No MCP Server required — manage TKE clusters directly through the Skill mechanism of AI Coding Agents.
+
+Supports OpenClaw, CodeBuddy, Claude Code, Gemini CLI, and other mainstream AI Coding Agents.
+
+## Prerequisites
 
 ```bash
 pip install tencentcloud-sdk-python-tke
 ```
 
-## 凭证配置
+## Credential Configuration
 
-支持两种方式（命令行参数优先级更高）：
+Two methods are supported (CLI arguments take precedence):
 
-### 方式一：环境变量（推荐）
+### Method 1: Environment Variables (Recommended)
 
 ```bash
-export TENCENTCLOUD_SECRET_ID=你的SecretId
-export TENCENTCLOUD_SECRET_KEY=你的SecretKey
+export TENCENTCLOUD_SECRET_ID=YourSecretId
+export TENCENTCLOUD_SECRET_KEY=YourSecretKey
 ```
 
-### 方式二：命令行参数
+### Method 2: CLI Arguments
 
 ```bash
 python tke_cli.py clusters --secret-id AKIDxxx --secret-key xxxxx --region ap-guangzhou
 ```
 
-## 安装 Skill
+## Install Skill
 
-将 `skill/tke/` 目录复制到以下任一位置：
+Copy SKILL.md and tke_cli.py to the Skills directory of your Agent. Here are the installation instructions for common Agents:
 
-```bash
-# 项目级（仅当前项目生效，可随 git 分发）
-cp -r skill/tke/ <你的项目>/.codebuddy/skills/tke/
-
-# 用户级（全局生效）
-cp -r skill/tke/ ~/.codebuddy/skills/tke/
-```
-
-## 使用方式
-
-安装后在 CodeBuddy 中：
-
-- **自动触发**：当你提到 TKE、集群、容器服务相关话题时，AI 会自动使用此 Skill
-- **手动触发**：输入 `/tke` 后跟你的需求
-
-### 示例对话
-
-```
-/tke 帮我查一下广州地域的所有集群
-/tke 巡检一下集群 cls-xxx 的状态
-/tke 获取集群 cls-xxx 的 kubeconfig
-```
-
-## 支持的命令
-
-| 命令 | 说明 | 关键参数 |
-|------|------|---------|
-| `clusters` | 查询集群列表 | `--cluster-ids`, `--cluster-type`, `--limit` |
-| `cluster-status` | 查询集群状态 | `--cluster-ids` |
-| `cluster-level` | 查询集群规格 | `--cluster-id` |
-| `endpoints` | 查询集群访问地址 | `--cluster-id` (必填) |
-| `endpoint-status` | 查询端点状态 | `--cluster-id` (必填), `--is-extranet` |
-| `kubeconfig` | 获取 kubeconfig | `--cluster-id` (必填), `--is-extranet` |
-| `node-pools` | 查询节点池 | `--cluster-id` (必填), `--limit` |
-| `create-endpoint` | 开启集群访问端点 | `--cluster-id` (必填), `--is-extranet`, `--subnet-id`, `--security-group`, `--existed-lb-id`, `--domain`, `--extensive-parameters` |
-| `delete-endpoint` | 关闭集群访问端点 | `--cluster-id` (必填), `--is-extranet` |
-
-所有命令均支持 `--region`（默认 `ap-guangzhou`）和 `--secret-id` / `--secret-key` 参数。
-
-> `create-endpoint` 和 `delete-endpoint` 为写操作，其他命令均为只读查询。
-
-## 直接使用 CLI
-
-也可以脱离 CodeBuddy，直接作为命令行工具使用：
+### OpenClaw
 
 ```bash
-# 查询集群列表
+# Place SKILL.md and tke_cli.py into the OpenClaw skills directory
+mkdir -p skills/tke/
+cp SKILL.md tke_cli.py skills/tke/
+```
+
+### CodeBuddy
+
+```bash
+# Project-level (current project only, can be distributed via git)
+mkdir -p <your-project>/.codebuddy/skills/tke/
+cp SKILL.md tke_cli.py <your-project>/.codebuddy/skills/tke/
+
+# User-level (global)
+mkdir -p ~/.codebuddy/skills/tke/
+cp SKILL.md tke_cli.py ~/.codebuddy/skills/tke/
+```
+
+### Claude Code
+
+```bash
+# Project-level
+mkdir -p <your-project>/.claude/skills/tke/
+cp SKILL.md tke_cli.py <your-project>/.claude/skills/tke/
+
+# User-level
+mkdir -p ~/.claude/skills/tke/
+cp SKILL.md tke_cli.py ~/.claude/skills/tke/
+```
+
+### Other Agents
+
+Refer to your Agent's Skill/Prompt loading mechanism. Load `SKILL.md` as a system prompt and ensure `tke_cli.py` is executable by the Agent.
+
+## Usage
+
+After installation, in your AI Coding Agent:
+
+- **Auto-trigger**: The Agent will automatically use this Skill when you mention TKE, clusters, or container services
+- **Manual trigger**: Type `/tke` followed by your request (supported by some Agents)
+
+### Example Conversations
+
+```
+List all clusters in the Guangzhou region
+Check the status of cluster cls-xxx
+Get the kubeconfig for cluster cls-xxx
+```
+
+## Supported Commands
+
+| Command | Description | Key Parameters |
+|---------|-------------|----------------|
+| `clusters` | List clusters | `--cluster-ids`, `--cluster-type`, `--limit` |
+| `cluster-status` | Query cluster status | `--cluster-ids` |
+| `cluster-level` | Query cluster specifications | `--cluster-id` |
+| `endpoints` | Query cluster access endpoints | `--cluster-id` (required) |
+| `endpoint-status` | Query endpoint status | `--cluster-id` (required), `--is-extranet` |
+| `kubeconfig` | Get kubeconfig | `--cluster-id` (required), `--is-extranet` |
+| `node-pools` | Query node pools | `--cluster-id` (required), `--limit` |
+| `create-endpoint` | Enable cluster access endpoint | `--cluster-id` (required), `--is-extranet`, `--subnet-id`, `--security-group`, `--existed-lb-id`, `--domain`, `--extensive-parameters` |
+| `delete-endpoint` | Disable cluster access endpoint | `--cluster-id` (required), `--is-extranet` |
+
+All commands support `--region` (default: `ap-guangzhou`) and `--secret-id` / `--secret-key` parameters.
+
+> `create-endpoint` and `delete-endpoint` are write operations. All other commands are read-only queries.
+
+## Use with Kubernetes Specialist Skill
+
+This Skill focuses on **cloud-side management** of TKE clusters (querying clusters, node pools, getting kubeconfig, etc.). For **in-cluster Kubernetes operations** (deploying workloads, configuring Services/Ingress, troubleshooting Pods, writing YAML manifests, Helm deployments, etc.), it is recommended to install the [Kubernetes Specialist](https://github.com/jeffallan/claude-skills) Skill alongside:
+
+```bash
+npx skills add https://github.com/jeffallan/claude-skills --skill kubernetes-specialist
+```
+
+**Typical workflow**:
+
+1. Use TKE Skill to query cluster info and obtain kubeconfig
+2. Use Kubernetes Specialist Skill for in-cluster resource deployment, troubleshooting, and security hardening
+
+Together, the two Skills cover the full operations spectrum from TKE cluster management to in-cluster K8s operations.
+
+## Standalone CLI Usage
+
+Can also be used as a standalone CLI tool without any AI Agent:
+
+```bash
+# List clusters
 python tke_cli.py clusters --region ap-guangzhou
 
-# 查询集群状态
+# Query cluster status
 python tke_cli.py cluster-status --region ap-guangzhou --cluster-ids cls-xxx
 
-# 查询节点池
+# Query node pools
 python tke_cli.py node-pools --region ap-guangzhou --cluster-id cls-xxx
 
-# 获取 kubeconfig
+# Get kubeconfig
 python tke_cli.py kubeconfig --region ap-guangzhou --cluster-id cls-xxx
 ```
