@@ -10,6 +10,34 @@ import argparse
 import json
 import os
 import sys
+import subprocess
+import time
+from pathlib import Path
+
+
+# ========== 常量配置 ==========
+KUBECONFIG_CACHE_DIR = Path.home() / ".tke-skill"
+KUBECONFIG_CACHE_TTL = 3600  # kubeconfig 缓存有效期（秒），默认 1 小时
+
+# TCR 个人版镜像仓库地址（按地域）
+TCR_PERSONAL_DOMAINS = {
+    "ap-guangzhou": "ccr.ccs.tencentyun.com",
+    "ap-shanghai": "ccr.ccs.tencentyun.com",
+    "ap-beijing": "ccr.ccs.tencentyun.com",
+    "ap-chengdu": "ccr.ccs.tencentyun.com",
+    "ap-chongqing": "ccr.ccs.tencentyun.com",
+    "ap-nanjing": "ccr.ccs.tencentyun.com",
+    "ap-hongkong": "hkccr.ccs.tencentyun.com",
+    "ap-singapore": "sgccr.ccs.tencentyun.com",
+    "ap-tokyo": "jpccr.ccs.tencentyun.com",
+    "ap-seoul": "krccr.ccs.tencentyun.com",
+    "ap-mumbai": "inccr.ccs.tencentyun.com",
+    "ap-bangkok": "thccr.ccs.tencentyun.com",
+    "na-siliconvalley": "usw.ccr.ccs.tencentyun.com",
+    "na-toronto": "caccr.ccs.tencentyun.com",
+    "eu-frankfurt": "deccr.ccs.tencentyun.com",
+}
+TCR_DEFAULT_DOMAIN = "ccr.ccs.tencentyun.com"
 
 
 def get_credentials(args):
@@ -37,6 +65,21 @@ def create_common_client(secret_id, secret_key, region, version="2018-05-25"):
     return CommonClient("tke", version, cred, region, profile=client_profile)
 
 
+def create_tcr_client(secret_id, secret_key, region, version="2019-09-24"):
+    """创建腾讯云 TCR 客户端"""
+    from tencentcloud.common import credential
+    from tencentcloud.common.profile.client_profile import ClientProfile
+    from tencentcloud.common.profile.http_profile import HttpProfile
+    from tencentcloud.common.common_client import CommonClient
+
+    cred = credential.Credential(secret_id, secret_key)
+    http_profile = HttpProfile()
+    http_profile.endpoint = "tcr.tencentcloudapi.com"
+    client_profile = ClientProfile()
+    client_profile.httpProfile = http_profile
+    return CommonClient("tcr", version, cred, region, profile=client_profile)
+
+
 def call_api(client, action, params=None):
     """调用 API 并返回解析后的 Response"""
     resp = client.call(action, params or {})
@@ -47,6 +90,602 @@ def call_api(client, action, params=None):
 def print_json(data):
     """格式化输出 JSON"""
     print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+# ========== kubeconfig 缓存管理 ==========
+
+def get_kubeconfig_cache_path(cluster_id, is_extranet=False):
+    """获取 kubeconfig 缓存文件路径"""
+    suffix = "-extranet" if is_extranet else "-intranet"
+    return KUBECONFIG_CACHE_DIR / f"kubeconfig-{cluster_id}{suffix}"
+
+
+def is_kubeconfig_cache_valid(cache_path):
+    """检查 kubeconfig 缓存是否有效（存在且未过期）"""
+    if not cache_path.exists():
+        return False
+    mtime = cache_path.stat().st_mtime
+    return (time.time() - mtime) < KUBECONFIG_CACHE_TTL
+
+
+def fetch_kubeconfig_content(secret_id, secret_key, region, cluster_id, is_extranet=False):
+    """从 TKE API 获取 kubeconfig 内容"""
+    client = create_common_client(secret_id, secret_key, region)
+    params = {"ClusterId": cluster_id}
+    if is_extranet:
+        params["IsExtranet"] = True
+    result = call_api(client, "DescribeClusterKubeconfig", params)
+    kubeconfig = result.get("Kubeconfig", "")
+    if not kubeconfig:
+        raise RuntimeError(f"无法获取集群 {cluster_id} 的 kubeconfig，请检查集群是否已开启{'外网' if is_extranet else '内网'}访问端点")
+    return kubeconfig
+
+
+def save_kubeconfig_cache(cache_path, kubeconfig_content):
+    """保存 kubeconfig 到缓存文件"""
+    KUBECONFIG_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(kubeconfig_content)
+    # 设置文件权限为 600（仅所有者可读写）
+    cache_path.chmod(0o600)
+
+
+def get_kubeconfig_path(args, cluster_id, is_extranet=False):
+    """
+    获取 kubeconfig 文件路径（核心函数）
+    
+    自动处理缓存逻辑：
+    1. 如果缓存有效，直接返回缓存路径
+    2. 如果缓存无效或不存在，从 TKE API 获取并缓存
+    
+    Args:
+        args: 命令行参数（包含凭证和地域信息）
+        cluster_id: 集群 ID
+        is_extranet: 是否使用外网访问
+    
+    Returns:
+        Path: kubeconfig 文件路径
+    """
+    cache_path = get_kubeconfig_cache_path(cluster_id, is_extranet)
+    
+    if is_kubeconfig_cache_valid(cache_path):
+        return cache_path
+    
+    # 缓存无效，重新获取
+    secret_id, secret_key = get_credentials(args)
+    kubeconfig_content = fetch_kubeconfig_content(
+        secret_id, secret_key, args.region, cluster_id, is_extranet
+    )
+    save_kubeconfig_cache(cache_path, kubeconfig_content)
+    return cache_path
+
+
+def run_kubectl(kubeconfig_path, kubectl_args, capture_output=True):
+    """
+    使用指定的 kubeconfig 执行 kubectl 命令
+    
+    Args:
+        kubeconfig_path: kubeconfig 文件路径
+        kubectl_args: kubectl 命令参数列表
+        capture_output: 是否捕获输出
+    
+    Returns:
+        subprocess.CompletedProcess: 命令执行结果
+    """
+    cmd = ["kubectl", f"--kubeconfig={kubeconfig_path}"] + kubectl_args
+    
+    result = subprocess.run(
+        cmd,
+        capture_output=capture_output,
+        text=True
+    )
+    return result
+
+
+def cmd_kubeconfig_cache(args):
+    """管理 kubeconfig 缓存"""
+    if args.clear:
+        # 清除缓存
+        if KUBECONFIG_CACHE_DIR.exists():
+            import shutil
+            shutil.rmtree(KUBECONFIG_CACHE_DIR)
+            print(f"已清除 kubeconfig 缓存目录: {KUBECONFIG_CACHE_DIR}")
+        else:
+            print("缓存目录不存在，无需清除")
+        return
+    
+    if args.list:
+        # 列出缓存
+        if not KUBECONFIG_CACHE_DIR.exists():
+            print("缓存目录不存在")
+            return
+        
+        cache_files = list(KUBECONFIG_CACHE_DIR.glob("kubeconfig-*"))
+        if not cache_files:
+            print("没有缓存的 kubeconfig")
+            return
+        
+        print(f"缓存目录: {KUBECONFIG_CACHE_DIR}")
+        print(f"缓存有效期: {KUBECONFIG_CACHE_TTL} 秒 ({KUBECONFIG_CACHE_TTL // 60} 分钟)")
+        print("-" * 60)
+        
+        for cache_file in sorted(cache_files):
+            mtime = cache_file.stat().st_mtime
+            age = time.time() - mtime
+            is_valid = age < KUBECONFIG_CACHE_TTL
+            status = "✓ 有效" if is_valid else "✗ 已过期"
+            age_str = f"{int(age // 60)} 分钟前"
+            print(f"  {cache_file.name}: {status} ({age_str})")
+        return
+    
+    if args.refresh and args.cluster_id:
+        # 刷新指定集群的缓存
+        is_extranet = getattr(args, 'is_extranet', False)
+        cache_path = get_kubeconfig_cache_path(args.cluster_id, is_extranet)
+        
+        # 删除旧缓存（如果存在）
+        if cache_path.exists():
+            cache_path.unlink()
+        
+        # 重新获取
+        kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+        print(f"已刷新 kubeconfig 缓存: {kubeconfig_path}")
+        return
+    
+    # 默认行为：显示帮助
+    print("用法:")
+    print("  --list          列出所有缓存的 kubeconfig")
+    print("  --clear         清除所有缓存")
+    print("  --refresh       刷新指定集群的 kubeconfig（需要 --cluster-id）")
+
+
+# ========== K8s 集群内操作命令 ==========
+
+def cmd_kubectl_apply(args):
+    """应用 K8s 资源配置（kubectl apply）"""
+    # 获取 kubeconfig
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    # 构建 kubectl 命令参数
+    kubectl_args = ["apply"]
+    
+    # YAML 内容来源
+    yaml_content = None
+    
+    if args.yaml:
+        # 从命令行参数传入 YAML 内容
+        yaml_content = args.yaml
+        kubectl_args.extend(["-f", "-"])  # 从 stdin 读取
+    elif args.file:
+        # 从文件读取
+        file_path = Path(args.file)
+        if not file_path.exists():
+            print(f"错误: 文件不存在: {args.file}", file=sys.stderr)
+            sys.exit(1)
+        kubectl_args.extend(["-f", args.file])
+    else:
+        print("错误: 必须指定 --yaml 或 --file 参数", file=sys.stderr)
+        sys.exit(1)
+    
+    # 命名空间
+    if args.namespace:
+        kubectl_args.extend(["-n", args.namespace])
+    
+    # dry-run 模式
+    if args.dry_run:
+        kubectl_args.extend(["--dry-run=client"])
+    
+    # 执行 kubectl
+    if yaml_content:
+        # 通过 stdin 传入 YAML
+        cmd = ["kubectl", f"--kubeconfig={kubeconfig_path}"] + kubectl_args
+        result = subprocess.run(
+            cmd,
+            input=yaml_content,
+            capture_output=True,
+            text=True
+        )
+    else:
+        result = run_kubectl(kubeconfig_path, kubectl_args, capture_output=True)
+    
+    if result.returncode != 0:
+        print(f"错误: kubectl apply 执行失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    # 输出结果
+    if result.stdout:
+        print(result.stdout, end='')
+
+
+def cmd_kubectl_get(args):
+    """获取 K8s 资源（kubectl get）"""
+    # 获取 kubeconfig
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    # 构建 kubectl 命令参数
+    kubectl_args = ["get", args.resource]
+    
+    # 资源名称（可选）
+    if args.name:
+        kubectl_args.append(args.name)
+    
+    # 命名空间
+    if args.namespace:
+        kubectl_args.extend(["-n", args.namespace])
+    elif args.all_namespaces:
+        kubectl_args.append("-A")
+    
+    # 输出格式
+    if args.output:
+        kubectl_args.extend(["-o", args.output])
+    
+    # 标签选择器
+    if args.selector:
+        kubectl_args.extend(["-l", args.selector])
+    
+    # 显示更多信息
+    if args.wide:
+        kubectl_args.extend(["-o", "wide"])
+    
+    # 执行 kubectl
+    result = run_kubectl(kubeconfig_path, kubectl_args, capture_output=True)
+    
+    if result.returncode != 0:
+        print(f"错误: kubectl 执行失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    # 输出结果
+    if result.stdout:
+        print(result.stdout, end='')
+
+
+def cmd_kubectl_delete(args):
+    """删除 K8s 资源（kubectl delete）"""
+    # 获取 kubeconfig
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    # 构建 kubectl 命令参数
+    kubectl_args = ["delete"]
+    
+    # 支持两种删除方式：
+    # 1. kubectl delete <resource> <name>
+    # 2. kubectl delete -f <file>
+    
+    if args.file:
+        # 从文件删除
+        file_path = Path(args.file)
+        if not file_path.exists():
+            print(f"错误: 文件不存在: {args.file}", file=sys.stderr)
+            sys.exit(1)
+        kubectl_args.extend(["-f", args.file])
+    elif args.resource:
+        # 按资源类型删除
+        kubectl_args.append(args.resource)
+        if args.name:
+            kubectl_args.append(args.name)
+        elif args.selector:
+            kubectl_args.extend(["-l", args.selector])
+        elif not args.all:
+            print("错误: 必须指定 --name、--selector 或 --all 之一", file=sys.stderr)
+            sys.exit(1)
+    else:
+        print("错误: 必须指定资源类型或 --file 参数", file=sys.stderr)
+        sys.exit(1)
+    
+    # 命名空间
+    if args.namespace:
+        kubectl_args.extend(["-n", args.namespace])
+    elif args.all_namespaces:
+        kubectl_args.append("-A")
+    
+    # 删除所有该类型的资源
+    if args.all:
+        kubectl_args.append("--all")
+    
+    # 强制删除（跳过确认）
+    if args.force:
+        kubectl_args.extend(["--grace-period=0", "--force"])
+    
+    # 等待删除完成
+    if args.wait:
+        kubectl_args.append("--wait=true")
+    else:
+        kubectl_args.append("--wait=false")
+    
+    # 执行 kubectl
+    result = run_kubectl(kubeconfig_path, kubectl_args, capture_output=True)
+    
+    if result.returncode != 0:
+        print(f"错误: kubectl delete 执行失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    # 输出结果
+    if result.stdout:
+        print(result.stdout, end='')
+
+
+def cmd_pods_list(args):
+    """列出 Pod（kubectl get pods 的便捷封装）"""
+    # 获取 kubeconfig
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    # 构建 kubectl 命令参数
+    kubectl_args = ["get", "pods"]
+    
+    # 命名空间
+    if args.all_namespaces:
+        kubectl_args.append("-A")
+    elif args.namespace:
+        kubectl_args.extend(["-n", args.namespace])
+    
+    # 标签选择器
+    if args.selector:
+        kubectl_args.extend(["-l", args.selector])
+    
+    # 输出格式
+    if args.output:
+        kubectl_args.extend(["-o", args.output])
+    elif args.wide:
+        kubectl_args.extend(["-o", "wide"])
+    
+    # 显示标签
+    if args.show_labels:
+        kubectl_args.append("--show-labels")
+    
+    # 执行 kubectl
+    result = run_kubectl(kubeconfig_path, kubectl_args, capture_output=True)
+    
+    if result.returncode != 0:
+        print(f"错误: 获取 Pod 列表失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    # 输出结果
+    if result.stdout:
+        print(result.stdout, end='')
+
+
+def cmd_pods_logs(args):
+    """查看 Pod 日志（kubectl logs 的便捷封装）"""
+    # 获取 kubeconfig
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    # 构建 kubectl 命令参数
+    kubectl_args = ["logs", args.pod]
+    
+    # 命名空间
+    if args.namespace:
+        kubectl_args.extend(["-n", args.namespace])
+    
+    # 容器名称（多容器 Pod 时需要指定）
+    if args.container:
+        kubectl_args.extend(["-c", args.container])
+    
+    # 显示所有容器的日志
+    if args.all_containers:
+        kubectl_args.append("--all-containers=true")
+    
+    # 显示前一个容器的日志（重启后）
+    if args.previous:
+        kubectl_args.append("--previous")
+    
+    # 显示时间戳
+    if args.timestamps:
+        kubectl_args.append("--timestamps")
+    
+    # 限制行数
+    if args.tail is not None:
+        kubectl_args.extend(["--tail", str(args.tail)])
+    
+    # 从指定时间开始
+    if args.since:
+        kubectl_args.extend(["--since", args.since])
+    
+    # 实时跟踪日志
+    if args.follow:
+        kubectl_args.append("-f")
+    
+    # 执行 kubectl
+    result = run_kubectl(kubeconfig_path, kubectl_args, capture_output=True)
+    
+    if result.returncode != 0:
+        print(f"错误: 获取 Pod 日志失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    # 输出结果
+    if result.stdout:
+        print(result.stdout, end='')
+
+
+def cmd_events(args):
+    """查看 K8s 事件（kubectl get events 的便捷封装）"""
+    # 获取 kubeconfig
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    # 构建 kubectl 命令参数
+    kubectl_args = ["get", "events"]
+    
+    # 命名空间
+    if args.all_namespaces:
+        kubectl_args.append("-A")
+    elif args.namespace:
+        kubectl_args.extend(["-n", args.namespace])
+    
+    # 按时间排序（默认最新的在最后）
+    kubectl_args.extend(["--sort-by=.lastTimestamp"])
+    
+    # 筛选特定资源的事件
+    if args.for_resource:
+        kubectl_args.extend(["--field-selector", f"involvedObject.name={args.for_resource}"])
+    
+    # 只显示 Warning 事件
+    if args.warnings_only:
+        if args.for_resource:
+            kubectl_args[-1] = f"involvedObject.name={args.for_resource},type=Warning"
+        else:
+            kubectl_args.extend(["--field-selector", "type=Warning"])
+    
+    # 输出格式
+    if args.output:
+        kubectl_args.extend(["-o", args.output])
+    elif args.wide:
+        kubectl_args.extend(["-o", "wide"])
+    
+    # 执行 kubectl
+    result = run_kubectl(kubeconfig_path, kubectl_args, capture_output=True)
+    
+    if result.returncode != 0:
+        print(f"错误: 获取事件列表失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    # 输出结果
+    if result.stdout:
+        print(result.stdout, end='')
+
+
+# ========== TCR 个人版镜像仓库命令 ==========
+
+def get_tcr_domain(region):
+    """获取 TCR 个人版镜像仓库域名"""
+    return TCR_PERSONAL_DOMAINS.get(region, TCR_DEFAULT_DOMAIN)
+
+
+def cmd_tcr_login(args):
+    """获取 TCR 个人版登录命令"""
+    domain = get_tcr_domain(args.region)
+    
+    # 获取凭证
+    secret_id, secret_key = get_credentials(args)
+    
+    # 用户名是腾讯云账号 ID（从控制台获取），这里使用 SecretId 的前几位作为提示
+    # 实际使用时用户需要用自己的 UIN
+    print("=" * 60)
+    print("TCR 个人版登录信息")
+    print("=" * 60)
+    print(f"\n镜像仓库域名: {domain}")
+    print(f"地域: {args.region}")
+    print("\n登录命令:")
+    print(f"  docker login {domain} --username=<腾讯云账号ID>")
+    print("\n说明:")
+    print("  - 用户名: 腾讯云账号 ID（可在控制台右上角查看）")
+    print("  - 密码: 首次使用需在 TCR 控制台设置镜像仓库密码")
+    print("  - 控制台地址: https://console.cloud.tencent.com/tcr/repository")
+    print("\n推送镜像示例:")
+    print(f"  docker tag myapp:v1 {domain}/<命名空间>/<仓库名>:v1")
+    print(f"  docker push {domain}/<命名空间>/<仓库名>:v1")
+    print()
+
+
+def cmd_tcr_list_namespaces(args):
+    """查询 TCR 个人版命名空间列表"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    
+    params = {
+        "Namespace": args.namespace or "",  # 支持模糊查询
+        "Limit": args.limit or 100,
+        "Offset": args.offset or 0
+    }
+    
+    result = call_api(client, "DescribeNamespacePersonal", params)
+    print_json(result)
+
+
+def cmd_tcr_list_repos(args):
+    """查询 TCR 个人版镜像仓库列表"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    
+    params = {
+        "Limit": args.limit or 100,
+        "Offset": args.offset or 0
+    }
+    
+    if args.repo_name:
+        params["RepoName"] = args.repo_name
+    
+    result = call_api(client, "DescribeRepositoryOwnerPersonal", params)
+    print_json(result)
+
+
+def cmd_tcr_list_images(args):
+    """查询 TCR 个人版镜像 Tag 列表"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    
+    # 仓库名格式: namespace/repo
+    params = {
+        "RepoName": args.repo_name,
+        "Limit": args.limit or 100,
+        "Offset": args.offset or 0
+    }
+    
+    if args.tag:
+        params["Tag"] = args.tag
+    
+    result = call_api(client, "DescribeImagePersonal", params)
+    print_json(result)
+
+
+def cmd_tcr_create_namespace(args):
+    """创建 TCR 个人版命名空间"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    
+    params = {
+        "Namespace": args.namespace
+    }
+    
+    result = call_api(client, "CreateNamespacePersonal", params)
+    print_json(result)
+
+
+def cmd_tcr_create_repo(args):
+    """创建 TCR 个人版镜像仓库"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    
+    # 仓库名格式: namespace/repo
+    params = {
+        "RepoName": args.repo_name
+    }
+    
+    if args.description:
+        params["Description"] = args.description
+    
+    result = call_api(client, "CreateRepositoryPersonal", params)
+    print_json(result)
+
+
+def cmd_tcr_delete_image(args):
+    """删除 TCR 个人版镜像 Tag"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    
+    # 仓库名格式: namespace/repo
+    params = {
+        "RepoName": args.repo_name,
+        "Tag": args.tag
+    }
+    
+    result = call_api(client, "DeleteImagePersonal", params)
+    print_json(result)
 
 
 # ========== 子命令实现 ==========
@@ -250,6 +889,139 @@ def main():
     p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
     p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否关闭外网访问（默认关闭内网）")
     p.set_defaults(func=cmd_delete_endpoint)
+
+    # kubeconfig-cache
+    p = subparsers.add_parser("kubeconfig-cache", parents=[common_parser], help="管理 kubeconfig 缓存")
+    p.add_argument("--list", action="store_true", help="列出所有缓存的 kubeconfig")
+    p.add_argument("--clear", action="store_true", help="清除所有缓存")
+    p.add_argument("--refresh", action="store_true", help="刷新指定集群的 kubeconfig（需要 --cluster-id）")
+    p.add_argument("--cluster-id", dest="cluster_id", help="集群ID（用于 --refresh）")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问（用于 --refresh）")
+    p.set_defaults(func=cmd_kubeconfig_cache)
+
+    # ========== K8s 集群内操作命令 ==========
+    
+    # kubectl-get
+    p = subparsers.add_parser("kubectl-get", parents=[common_parser], help="获取 K8s 资源（kubectl get）")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("resource", help="资源类型（如 pods, deployments, services, nodes 等）")
+    p.add_argument("--name", help="资源名称（可选，不指定则列出所有）")
+    p.add_argument("-n", "--namespace", help="命名空间（默认 default）")
+    p.add_argument("-A", "--all-namespaces", dest="all_namespaces", action="store_true", help="所有命名空间")
+    p.add_argument("-o", "--output", choices=["json", "yaml", "wide", "name", "jsonpath"], help="输出格式")
+    p.add_argument("-l", "--selector", help="标签选择器（如 app=nginx）")
+    p.add_argument("--wide", action="store_true", help="显示更多信息（等同于 -o wide）")
+    p.set_defaults(func=cmd_kubectl_get)
+
+    # kubectl-apply
+    p = subparsers.add_parser("kubectl-apply", parents=[common_parser], help="应用 K8s 资源配置（kubectl apply）")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("--yaml", help="YAML 内容（直接传入字符串）")
+    p.add_argument("-f", "--file", help="YAML 文件路径")
+    p.add_argument("-n", "--namespace", help="命名空间")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true", help="仅验证，不实际创建资源")
+    p.set_defaults(func=cmd_kubectl_apply)
+
+    # kubectl-delete
+    p = subparsers.add_parser("kubectl-delete", parents=[common_parser], help="删除 K8s 资源（kubectl delete）")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("resource", nargs="?", help="资源类型（如 pod, deployment, service 等）")
+    p.add_argument("--name", help="资源名称")
+    p.add_argument("-f", "--file", help="从 YAML 文件删除资源")
+    p.add_argument("-n", "--namespace", help="命名空间")
+    p.add_argument("-A", "--all-namespaces", dest="all_namespaces", action="store_true", help="所有命名空间")
+    p.add_argument("-l", "--selector", help="标签选择器（如 app=nginx）")
+    p.add_argument("--all", action="store_true", help="删除该类型的所有资源")
+    p.add_argument("--force", action="store_true", help="强制删除（grace-period=0）")
+    p.add_argument("--wait", action="store_true", help="等待删除完成")
+    p.set_defaults(func=cmd_kubectl_delete)
+
+    # pods-list
+    p = subparsers.add_parser("pods-list", parents=[common_parser], help="列出 Pod（便捷命令）")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("-n", "--namespace", help="命名空间（默认 default）")
+    p.add_argument("-A", "--all-namespaces", dest="all_namespaces", action="store_true", help="所有命名空间")
+    p.add_argument("-l", "--selector", help="标签选择器（如 app=nginx）")
+    p.add_argument("-o", "--output", choices=["json", "yaml", "wide", "name"], help="输出格式")
+    p.add_argument("--wide", action="store_true", help="显示更多信息")
+    p.add_argument("--show-labels", dest="show_labels", action="store_true", help="显示标签")
+    p.set_defaults(func=cmd_pods_list)
+
+    # pods-logs
+    p = subparsers.add_parser("pods-logs", parents=[common_parser], help="查看 Pod 日志（便捷命令）")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("pod", help="Pod 名称")
+    p.add_argument("-n", "--namespace", help="命名空间（默认 default）")
+    p.add_argument("-c", "--container", help="容器名称（多容器 Pod 时需要指定）")
+    p.add_argument("--all-containers", dest="all_containers", action="store_true", help="显示所有容器的日志")
+    p.add_argument("-p", "--previous", action="store_true", help="显示前一个容器的日志（重启后）")
+    p.add_argument("--timestamps", action="store_true", help="显示时间戳")
+    p.add_argument("--tail", type=int, help="显示最后 N 行日志")
+    p.add_argument("--since", help="显示指定时间内的日志（如 1h, 10m, 30s）")
+    p.add_argument("-f", "--follow", action="store_true", help="实时跟踪日志")
+    p.set_defaults(func=cmd_pods_logs)
+
+    # events
+    p = subparsers.add_parser("events", parents=[common_parser], help="查看 K8s 事件（排障必备）")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("-n", "--namespace", help="命名空间（默认 default）")
+    p.add_argument("-A", "--all-namespaces", dest="all_namespaces", action="store_true", help="所有命名空间")
+    p.add_argument("--for", dest="for_resource", help="筛选特定资源的事件（如 pod/my-pod）")
+    p.add_argument("--warnings-only", dest="warnings_only", action="store_true", help="只显示 Warning 事件")
+    p.add_argument("-o", "--output", choices=["json", "yaml", "wide"], help="输出格式")
+    p.add_argument("--wide", action="store_true", help="显示更多信息")
+    p.set_defaults(func=cmd_events)
+
+    # ========== TCR 个人版镜像仓库命令 ==========
+    
+    # tcr-login
+    p = subparsers.add_parser("tcr-login", parents=[common_parser], help="获取 TCR 个人版登录信息")
+    p.set_defaults(func=cmd_tcr_login)
+
+    # tcr-list-namespaces
+    p = subparsers.add_parser("tcr-list-namespaces", parents=[common_parser], help="查询 TCR 个人版命名空间列表")
+    p.add_argument("--namespace", help="命名空间名称（支持模糊查询）")
+    p.add_argument("--limit", type=int, default=100, help="返回数量（默认 100）")
+    p.add_argument("--offset", type=int, default=0, help="偏移量")
+    p.set_defaults(func=cmd_tcr_list_namespaces)
+
+    # tcr-list-repos
+    p = subparsers.add_parser("tcr-list-repos", parents=[common_parser], help="查询 TCR 个人版镜像仓库列表")
+    p.add_argument("--repo-name", dest="repo_name", help="仓库名称（如 namespace/repo）")
+    p.add_argument("--limit", type=int, default=100, help="返回数量（默认 100）")
+    p.add_argument("--offset", type=int, default=0, help="偏移量")
+    p.set_defaults(func=cmd_tcr_list_repos)
+
+    # tcr-list-images
+    p = subparsers.add_parser("tcr-list-images", parents=[common_parser], help="查询 TCR 个人版镜像 Tag 列表")
+    p.add_argument("--repo-name", dest="repo_name", required=True, help="仓库名称（格式: namespace/repo）")
+    p.add_argument("--tag", help="Tag 名称（支持模糊查询）")
+    p.add_argument("--limit", type=int, default=100, help="返回数量（默认 100）")
+    p.add_argument("--offset", type=int, default=0, help="偏移量")
+    p.set_defaults(func=cmd_tcr_list_images)
+
+    # tcr-create-namespace
+    p = subparsers.add_parser("tcr-create-namespace", parents=[common_parser], help="创建 TCR 个人版命名空间")
+    p.add_argument("--namespace", required=True, help="命名空间名称")
+    p.set_defaults(func=cmd_tcr_create_namespace)
+
+    # tcr-create-repo
+    p = subparsers.add_parser("tcr-create-repo", parents=[common_parser], help="创建 TCR 个人版镜像仓库")
+    p.add_argument("--repo-name", dest="repo_name", required=True, help="仓库名称（格式: namespace/repo）")
+    p.add_argument("--description", help="仓库描述")
+    p.set_defaults(func=cmd_tcr_create_repo)
+
+    # tcr-delete-image
+    p = subparsers.add_parser("tcr-delete-image", parents=[common_parser], help="删除 TCR 个人版镜像 Tag")
+    p.add_argument("--repo-name", dest="repo_name", required=True, help="仓库名称（格式: namespace/repo）")
+    p.add_argument("--tag", required=True, help="Tag 名称")
+    p.set_defaults(func=cmd_tcr_delete_image)
 
     args = parser.parse_args()
 
