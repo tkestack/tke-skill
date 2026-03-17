@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-腾讯云 TKE CLI - 轻量级 TKE 集群管理命令行工具
+腾讯云 TKE CLI - 轻量级 TKE 集群管理、K8s 操作与 TCR 镜像仓库命令行工具
 
 支持通过环境变量或命令行参数传入腾讯云凭证。
-依赖：pip install tencentcloud-sdk-python-tke
+依赖：pip install tencentcloud-sdk-python-tke tencentcloud-sdk-python-tcr
+外部依赖：kubectl、helm（用于集群内操作）
 """
 
 import argparse
@@ -11,6 +12,7 @@ import json
 import os
 import sys
 import subprocess
+import shutil
 import time
 from pathlib import Path
 
@@ -90,6 +92,13 @@ def call_api(client, action, params=None):
 def print_json(data):
     """格式化输出 JSON"""
     print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def check_binary(name):
+    """检查命令行工具是否已安装"""
+    if not shutil.which(name):
+        print(f"错误：未找到 {name} 命令。请先安装 {name}。", file=sys.stderr)
+        sys.exit(1)
 
 
 # ========== kubeconfig 缓存管理 ==========
@@ -688,6 +697,462 @@ def cmd_tcr_delete_image(args):
     print_json(result)
 
 
+# ========== TCR 企业版命令 ==========
+
+def cmd_tcr_create_instance(args):
+    """创建 TCR 企业版实例"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    params = {
+        "RegistryName": args.registry_name,
+        "RegistryType": args.registry_type,
+    }
+    if args.charge_type is not None:
+        params["RegistryChargeType"] = args.charge_type
+    if args.deletion_protection:
+        params["DeletionProtection"] = True
+    result = call_api(client, "CreateInstance", params)
+    print_json(result)
+
+
+def cmd_tcr_delete_instance(args):
+    """删除 TCR 企业版实例"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    params = {"RegistryId": args.registry_id}
+    if args.delete_bucket:
+        params["DeleteBucket"] = True
+    result = call_api(client, "DeleteInstance", params)
+    print_json(result)
+
+
+def cmd_tcr_instances(args):
+    """查询 TCR 企业版实例列表"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    params = {}
+    if args.instance_name:
+        params["Registryname"] = args.instance_name
+    if args.limit is not None:
+        params["Limit"] = args.limit
+    if args.offset is not None:
+        params["Offset"] = args.offset
+    if args.all_instances:
+        params["AllRegion"] = True
+    result = call_api(client, "DescribeInstances", params)
+    print_json(result)
+
+
+def cmd_tcr_repos(args):
+    """查询 TCR 企业版镜像仓库列表"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    params = {"RegistryId": args.registry_id}
+    if args.namespace_name:
+        params["NamespaceName"] = args.namespace_name
+    if args.repository_name:
+        params["RepositoryName"] = args.repository_name
+    if args.limit is not None:
+        params["Limit"] = args.limit
+    if args.offset is not None:
+        params["Offset"] = args.offset
+    result = call_api(client, "DescribeRepositories", params)
+    print_json(result)
+
+
+def cmd_tcr_create_repo_enterprise(args):
+    """创建 TCR 企业版镜像仓库"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    params = {
+        "RegistryId": args.registry_id,
+        "NamespaceName": args.namespace_name,
+        "RepositoryName": args.repository_name,
+    }
+    if args.brief_description:
+        params["BriefDescription"] = args.brief_description
+    if args.description:
+        params["Description"] = args.description
+    result = call_api(client, "CreateRepository", params)
+    print_json(result)
+
+
+def cmd_tcr_delete_repo_enterprise(args):
+    """删除 TCR 企业版镜像仓库"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    params = {
+        "RegistryId": args.registry_id,
+        "NamespaceName": args.namespace_name,
+        "RepositoryName": args.repository_name,
+    }
+    result = call_api(client, "DeleteRepository", params)
+    print_json(result)
+
+
+def cmd_tcr_images(args):
+    """查询 TCR 企业版镜像版本列表"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    params = {
+        "RegistryId": args.registry_id,
+        "NamespaceName": args.namespace_name,
+        "RepositoryName": args.repository_name,
+    }
+    if args.image_version:
+        params["ImageVersion"] = args.image_version
+    if args.limit is not None:
+        params["Limit"] = args.limit
+    if args.offset is not None:
+        params["Offset"] = args.offset
+    result = call_api(client, "DescribeImages", params)
+    print_json(result)
+
+
+def cmd_tcr_namespaces(args):
+    """查询 TCR 企业版命名空间列表"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    params = {"RegistryId": args.registry_id}
+    if args.namespace_name:
+        params["NamespaceName"] = args.namespace_name
+    if args.limit is not None:
+        params["Limit"] = args.limit
+    if args.offset is not None:
+        params["Offset"] = args.offset
+    result = call_api(client, "DescribeNamespaces", params)
+    print_json(result)
+
+
+def cmd_tcr_create_ns(args):
+    """创建 TCR 企业版命名空间"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    params = {
+        "RegistryId": args.registry_id,
+        "NamespaceName": args.namespace_name,
+        "IsPublic": args.is_public,
+    }
+    result = call_api(client, "CreateNamespace", params)
+    print_json(result)
+
+
+def cmd_tcr_delete_ns(args):
+    """删除 TCR 企业版命名空间"""
+    secret_id, secret_key = get_credentials(args)
+    client = create_tcr_client(secret_id, secret_key, args.region)
+    params = {
+        "RegistryId": args.registry_id,
+        "NamespaceName": args.namespace_name,
+    }
+    result = call_api(client, "DeleteNamespace", params)
+    print_json(result)
+
+
+# ========== 更多 K8s 集群内操作命令 ==========
+
+def cmd_kubectl_describe(args):
+    """详细描述 K8s 资源（kubectl describe）"""
+    check_binary("kubectl")
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    kubectl_args = ["describe", args.resource]
+    if args.name:
+        kubectl_args.append(args.name)
+    if args.namespace:
+        kubectl_args.extend(["-n", args.namespace])
+    if args.selector:
+        kubectl_args.extend(["-l", args.selector])
+    
+    result = run_kubectl(kubeconfig_path, kubectl_args, capture_output=True)
+    
+    if result.returncode != 0:
+        print(f"错误: kubectl describe 执行失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    if result.stdout:
+        print(result.stdout, end='')
+
+
+def cmd_kubectl_create(args):
+    """快速创建 K8s 资源（kubectl create）"""
+    check_binary("kubectl")
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    kubectl_args = ["create", args.resource, args.name]
+    if args.namespace:
+        kubectl_args.extend(["-n", args.namespace])
+    if args.image:
+        kubectl_args.extend(["--image", args.image])
+    if args.replicas:
+        kubectl_args.extend(["--replicas", str(args.replicas)])
+    if args.port:
+        kubectl_args.extend(["--port", str(args.port)])
+    if args.dry_run:
+        kubectl_args.extend(["--dry-run", args.dry_run])
+    if args.output:
+        kubectl_args.extend(["-o", args.output])
+    
+    result = run_kubectl(kubeconfig_path, kubectl_args, capture_output=True)
+    
+    if result.returncode != 0:
+        print(f"错误: kubectl create 执行失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    if result.stdout:
+        print(result.stdout, end='')
+
+
+def cmd_kubectl_exec(args):
+    """在容器中执行命令（kubectl exec）"""
+    check_binary("kubectl")
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    kubectl_args = ["exec", args.pod]
+    if args.namespace:
+        kubectl_args.extend(["-n", args.namespace])
+    if args.container:
+        kubectl_args.extend(["-c", args.container])
+    
+    # 添加 kubeconfig 参数（必须在 -- 之前）
+    kubectl_args = ["--kubeconfig=" + str(kubeconfig_path)] + kubectl_args
+    
+    # 添加要执行的命令
+    kubectl_args.append("--")
+    kubectl_args.extend(args.exec_command)
+    
+    cmd = ["kubectl"] + kubectl_args
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    
+    if result.returncode != 0:
+        print(f"错误: kubectl exec 执行失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    if result.stdout:
+        print(result.stdout, end='')
+
+
+def cmd_kubectl_top(args):
+    """查看资源使用情况（kubectl top）"""
+    check_binary("kubectl")
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    kubectl_args = ["top", args.resource_type]
+    if args.name:
+        kubectl_args.append(args.name)
+    if args.all_namespaces:
+        kubectl_args.append("-A")
+    elif args.namespace:
+        kubectl_args.extend(["-n", args.namespace])
+    if args.containers and args.resource_type == "pods":
+        kubectl_args.append("--containers")
+    if args.sort_by:
+        kubectl_args.extend(["--sort-by", args.sort_by])
+    if args.selector:
+        kubectl_args.extend(["-l", args.selector])
+    
+    result = run_kubectl(kubeconfig_path, kubectl_args, capture_output=True)
+    
+    if result.returncode != 0:
+        print(f"错误: kubectl top 执行失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    if result.stdout:
+        print(result.stdout, end='')
+
+
+# ========== Helm 操作命令 ==========
+
+def cmd_helm_install(args):
+    """安装 Helm Chart"""
+    check_binary("helm")
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    cmd = ["helm", "install", args.release, args.chart]
+    cmd.extend(["-n", args.namespace or "default"])
+    cmd.extend(["--kubeconfig", str(kubeconfig_path)])
+    
+    if args.create_namespace:
+        cmd.append("--create-namespace")
+    if args.values:
+        for v in args.values:
+            cmd.extend(["-f", v])
+    if args.set:
+        for s in args.set:
+            cmd.extend(["--set", s])
+    if args.version:
+        cmd.extend(["--version", args.version])
+    if args.repo:
+        cmd.extend(["--repo", args.repo])
+    if args.wait:
+        cmd.append("--wait")
+    if args.timeout:
+        cmd.extend(["--timeout", args.timeout])
+    if args.dry_run:
+        cmd.append("--dry-run")
+    if args.atomic:
+        cmd.append("--atomic")
+    
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    
+    if result.returncode != 0:
+        print(f"错误: helm install 执行失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    if result.stdout:
+        print(result.stdout, end='')
+
+
+def cmd_helm_upgrade(args):
+    """升级 Helm Release"""
+    check_binary("helm")
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    cmd = ["helm", "upgrade", args.release, args.chart]
+    cmd.extend(["-n", args.namespace or "default"])
+    cmd.extend(["--kubeconfig", str(kubeconfig_path)])
+    
+    if args.install:
+        cmd.append("--install")
+    if args.values:
+        for v in args.values:
+            cmd.extend(["-f", v])
+    if args.set:
+        for s in args.set:
+            cmd.extend(["--set", s])
+    if args.version:
+        cmd.extend(["--version", args.version])
+    if args.repo:
+        cmd.extend(["--repo", args.repo])
+    if args.wait:
+        cmd.append("--wait")
+    if args.timeout:
+        cmd.extend(["--timeout", args.timeout])
+    if args.dry_run:
+        cmd.append("--dry-run")
+    if args.atomic:
+        cmd.append("--atomic")
+    if args.reuse_values:
+        cmd.append("--reuse-values")
+    
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    
+    if result.returncode != 0:
+        print(f"错误: helm upgrade 执行失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    if result.stdout:
+        print(result.stdout, end='')
+
+
+def cmd_helm_uninstall(args):
+    """卸载 Helm Release"""
+    check_binary("helm")
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    cmd = ["helm", "uninstall", args.release]
+    cmd.extend(["-n", args.namespace or "default"])
+    cmd.extend(["--kubeconfig", str(kubeconfig_path)])
+    
+    if args.keep_history:
+        cmd.append("--keep-history")
+    if args.wait:
+        cmd.append("--wait")
+    if args.timeout:
+        cmd.extend(["--timeout", args.timeout])
+    if args.dry_run:
+        cmd.append("--dry-run")
+    
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    
+    if result.returncode != 0:
+        print(f"错误: helm uninstall 执行失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    if result.stdout:
+        print(result.stdout, end='')
+
+
+def cmd_helm_list(args):
+    """列出 Helm Release"""
+    check_binary("helm")
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    cmd = ["helm", "list"]
+    cmd.extend(["--kubeconfig", str(kubeconfig_path)])
+    
+    if args.all_namespaces:
+        cmd.append("-A")
+    else:
+        cmd.extend(["-n", args.namespace or "default"])
+    if args.all:
+        cmd.append("--all")
+    if args.output:
+        cmd.extend(["-o", args.output])
+    if args.filter:
+        cmd.extend(["--filter", args.filter])
+    
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    
+    if result.returncode != 0:
+        print(f"错误: helm list 执行失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    if result.stdout:
+        print(result.stdout, end='')
+
+
+def cmd_helm_status(args):
+    """查看 Helm Release 状态"""
+    check_binary("helm")
+    is_extranet = getattr(args, 'is_extranet', False)
+    kubeconfig_path = get_kubeconfig_path(args, args.cluster_id, is_extranet)
+    
+    cmd = ["helm", "status", args.release]
+    cmd.extend(["-n", args.namespace or "default"])
+    cmd.extend(["--kubeconfig", str(kubeconfig_path)])
+    
+    if args.output:
+        cmd.extend(["-o", args.output])
+    if args.show_resources:
+        cmd.append("--show-resources")
+    
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    
+    if result.returncode != 0:
+        print(f"错误: helm status 执行失败", file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    
+    if result.stdout:
+        print(result.stdout, end='')
+
+
 # ========== 子命令实现 ==========
 
 def cmd_clusters(args):
@@ -1022,6 +1487,207 @@ def main():
     p.add_argument("--repo-name", dest="repo_name", required=True, help="仓库名称（格式: namespace/repo）")
     p.add_argument("--tag", required=True, help="Tag 名称")
     p.set_defaults(func=cmd_tcr_delete_image)
+
+    # ========== TCR 企业版命令 ==========
+
+    # tcr-create-instance
+    p = subparsers.add_parser("tcr-create-instance", parents=[common_parser], help="创建 TCR 企业版实例")
+    p.add_argument("--registry-name", dest="registry_name", required=True, help="实例名称（如 my-tcr）")
+    p.add_argument("--registry-type", dest="registry_type", required=True, choices=["basic", "standard", "premium"], help="实例类型：basic(基础版), standard(标准版), premium(高级版)")
+    p.add_argument("--charge-type", dest="charge_type", type=int, choices=[0, 1], help="计费类型：0=按量计费（默认），1=预付费")
+    p.add_argument("--deletion-protection", dest="deletion_protection", action="store_true", help="开启删除保护")
+    p.set_defaults(func=cmd_tcr_create_instance)
+
+    # tcr-delete-instance
+    p = subparsers.add_parser("tcr-delete-instance", parents=[common_parser], help="删除 TCR 企业版实例")
+    p.add_argument("--registry-id", dest="registry_id", required=True, help="TCR 实例 ID")
+    p.add_argument("--delete-bucket", dest="delete_bucket", action="store_true", help="同时删除关联的 COS 存储桶")
+    p.set_defaults(func=cmd_tcr_delete_instance)
+
+    # tcr-instances
+    p = subparsers.add_parser("tcr-instances", parents=[common_parser], help="查询 TCR 企业版实例列表")
+    p.add_argument("--instance-name", dest="instance_name", help="按实例名称筛选")
+    p.add_argument("--limit", type=int, help="最大返回数量")
+    p.add_argument("--offset", type=int, help="偏移量")
+    p.add_argument("--all-instances", dest="all_instances", action="store_true", help="查看所有地域的实例")
+    p.set_defaults(func=cmd_tcr_instances)
+
+    # tcr-repos (企业版)
+    p = subparsers.add_parser("tcr-repos", parents=[common_parser], help="查询 TCR 企业版镜像仓库列表")
+    p.add_argument("--registry-id", dest="registry_id", required=True, help="TCR 实例 ID")
+    p.add_argument("--namespace-name", dest="namespace_name", help="命名空间名称")
+    p.add_argument("--repository-name", dest="repository_name", help="仓库名称（模糊匹配）")
+    p.add_argument("--limit", type=int, help="最大返回数量")
+    p.add_argument("--offset", type=int, help="偏移量")
+    p.set_defaults(func=cmd_tcr_repos)
+
+    # tcr-create-repo-enterprise
+    p = subparsers.add_parser("tcr-create-repo-enterprise", parents=[common_parser], help="创建 TCR 企业版镜像仓库")
+    p.add_argument("--registry-id", dest="registry_id", required=True, help="TCR 实例 ID")
+    p.add_argument("--namespace-name", dest="namespace_name", required=True, help="命名空间名称")
+    p.add_argument("--repository-name", dest="repository_name", required=True, help="仓库名称")
+    p.add_argument("--brief-description", dest="brief_description", help="简短描述")
+    p.add_argument("--description", help="详细描述")
+    p.set_defaults(func=cmd_tcr_create_repo_enterprise)
+
+    # tcr-delete-repo-enterprise
+    p = subparsers.add_parser("tcr-delete-repo-enterprise", parents=[common_parser], help="删除 TCR 企业版镜像仓库")
+    p.add_argument("--registry-id", dest="registry_id", required=True, help="TCR 实例 ID")
+    p.add_argument("--namespace-name", dest="namespace_name", required=True, help="命名空间名称")
+    p.add_argument("--repository-name", dest="repository_name", required=True, help="仓库名称")
+    p.set_defaults(func=cmd_tcr_delete_repo_enterprise)
+
+    # tcr-images (企业版)
+    p = subparsers.add_parser("tcr-images", parents=[common_parser], help="查询 TCR 企业版镜像版本列表")
+    p.add_argument("--registry-id", dest="registry_id", required=True, help="TCR 实例 ID")
+    p.add_argument("--namespace-name", dest="namespace_name", required=True, help="命名空间名称")
+    p.add_argument("--repository-name", dest="repository_name", required=True, help="仓库名称")
+    p.add_argument("--image-version", dest="image_version", help="镜像版本/Tag（模糊匹配）")
+    p.add_argument("--limit", type=int, help="最大返回数量")
+    p.add_argument("--offset", type=int, help="偏移量")
+    p.set_defaults(func=cmd_tcr_images)
+
+    # tcr-namespaces (企业版)
+    p = subparsers.add_parser("tcr-namespaces", parents=[common_parser], help="查询 TCR 企业版命名空间列表")
+    p.add_argument("--registry-id", dest="registry_id", required=True, help="TCR 实例 ID")
+    p.add_argument("--namespace-name", dest="namespace_name", help="命名空间名称（模糊匹配）")
+    p.add_argument("--limit", type=int, help="最大返回数量")
+    p.add_argument("--offset", type=int, help="偏移量")
+    p.set_defaults(func=cmd_tcr_namespaces)
+
+    # tcr-create-ns (企业版)
+    p = subparsers.add_parser("tcr-create-ns", parents=[common_parser], help="创建 TCR 企业版命名空间")
+    p.add_argument("--registry-id", dest="registry_id", required=True, help="TCR 实例 ID")
+    p.add_argument("--namespace-name", dest="namespace_name", required=True, help="命名空间名称")
+    p.add_argument("--is-public", dest="is_public", action="store_true", default=False, help="是否为公开命名空间（默认私有）")
+    p.set_defaults(func=cmd_tcr_create_ns)
+
+    # tcr-delete-ns (企业版)
+    p = subparsers.add_parser("tcr-delete-ns", parents=[common_parser], help="删除 TCR 企业版命名空间")
+    p.add_argument("--registry-id", dest="registry_id", required=True, help="TCR 实例 ID")
+    p.add_argument("--namespace-name", dest="namespace_name", required=True, help="命名空间名称")
+    p.set_defaults(func=cmd_tcr_delete_ns)
+
+    # ========== 更多 K8s 操作命令 ==========
+
+    # kubectl-describe
+    p = subparsers.add_parser("kubectl-describe", parents=[common_parser], help="详细描述 K8s 资源（kubectl describe）")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("resource", help="资源类型（如 pod, deployment, service 等）")
+    p.add_argument("--name", help="资源名称")
+    p.add_argument("-n", "--namespace", help="命名空间")
+    p.add_argument("-l", "--selector", help="标签选择器")
+    p.set_defaults(func=cmd_kubectl_describe)
+
+    # kubectl-create
+    p = subparsers.add_parser("kubectl-create", parents=[common_parser], help="快速创建 K8s 资源（kubectl create）")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("resource", help="资源类型（如 deployment, service, configmap 等）")
+    p.add_argument("name", help="资源名称")
+    p.add_argument("-n", "--namespace", help="命名空间")
+    p.add_argument("--image", help="容器镜像（创建 deployment 时使用）")
+    p.add_argument("--replicas", type=int, help="副本数")
+    p.add_argument("--port", type=int, help="端口")
+    p.add_argument("--dry-run", dest="dry_run", choices=["client", "server"], help="试运行模式")
+    p.add_argument("-o", "--output", help="输出格式")
+    p.set_defaults(func=cmd_kubectl_create)
+
+    # kubectl-exec
+    p = subparsers.add_parser("kubectl-exec", parents=[common_parser], help="在容器中执行命令（kubectl exec）")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("pod", help="Pod 名称")
+    p.add_argument("-n", "--namespace", help="命名空间")
+    p.add_argument("-c", "--container", help="容器名称")
+    p.add_argument("exec_command", nargs="+", help="要执行的命令（放在 -- 之后）")
+    p.set_defaults(func=cmd_kubectl_exec)
+
+    # kubectl-top
+    p = subparsers.add_parser("kubectl-top", parents=[common_parser], help="查看资源使用情况（kubectl top）")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("resource_type", choices=["pods", "nodes"], help="资源类型（pods 或 nodes）")
+    p.add_argument("--name", help="资源名称（可选）")
+    p.add_argument("-n", "--namespace", help="命名空间")
+    p.add_argument("-A", "--all-namespaces", dest="all_namespaces", action="store_true", help="所有命名空间")
+    p.add_argument("--containers", action="store_true", help="显示容器级别的资源用量（仅 pods）")
+    p.add_argument("--sort-by", dest="sort_by", choices=["cpu", "memory"], help="排序方式")
+    p.add_argument("-l", "--selector", help="标签选择器")
+    p.set_defaults(func=cmd_kubectl_top)
+
+    # ========== Helm 操作命令 ==========
+
+    # helm-install
+    p = subparsers.add_parser("helm-install", parents=[common_parser], help="安装 Helm Chart")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("release", help="Release 名称")
+    p.add_argument("chart", help="Chart 名称或路径（如 bitnami/nginx 或 ./mychart）")
+    p.add_argument("-n", "--namespace", help="命名空间（默认 default）")
+    p.add_argument("-f", "--values", nargs="*", help="values 文件路径（可多个）")
+    p.add_argument("--set", nargs="*", help="覆盖 values（如 image.tag=v1.0）")
+    p.add_argument("--version", help="Chart 版本")
+    p.add_argument("--repo", help="Chart 仓库 URL")
+    p.add_argument("--create-namespace", dest="create_namespace", action="store_true", help="自动创建命名空间")
+    p.add_argument("--wait", action="store_true", help="等待所有资源就绪")
+    p.add_argument("--timeout", help="超时时间（如 5m0s）")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true", help="试运行")
+    p.add_argument("--atomic", action="store_true", help="失败时自动回滚")
+    p.set_defaults(func=cmd_helm_install)
+
+    # helm-upgrade
+    p = subparsers.add_parser("helm-upgrade", parents=[common_parser], help="升级 Helm Release")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("release", help="Release 名称")
+    p.add_argument("chart", help="Chart 名称或路径")
+    p.add_argument("-n", "--namespace", help="命名空间")
+    p.add_argument("-f", "--values", nargs="*", help="values 文件路径")
+    p.add_argument("--set", nargs="*", help="覆盖 values")
+    p.add_argument("--version", help="Chart 版本")
+    p.add_argument("--repo", help="Chart 仓库 URL")
+    p.add_argument("--install", action="store_true", help="如果 Release 不存在则安装")
+    p.add_argument("--wait", action="store_true", help="等待所有资源就绪")
+    p.add_argument("--timeout", help="超时时间")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true", help="试运行")
+    p.add_argument("--atomic", action="store_true", help="失败时自动回滚")
+    p.add_argument("--reuse-values", dest="reuse_values", action="store_true", help="复用上次的 values")
+    p.set_defaults(func=cmd_helm_upgrade)
+
+    # helm-uninstall
+    p = subparsers.add_parser("helm-uninstall", parents=[common_parser], help="卸载 Helm Release")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("release", help="Release 名称")
+    p.add_argument("-n", "--namespace", help="命名空间")
+    p.add_argument("--keep-history", dest="keep_history", action="store_true", help="保留发布历史")
+    p.add_argument("--wait", action="store_true", help="等待删除完成")
+    p.add_argument("--timeout", help="超时时间")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true", help="试运行")
+    p.set_defaults(func=cmd_helm_uninstall)
+
+    # helm-list
+    p = subparsers.add_parser("helm-list", parents=[common_parser], help="列出 Helm Release")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("-n", "--namespace", help="命名空间")
+    p.add_argument("-A", "--all-namespaces", dest="all_namespaces", action="store_true", help="查看所有命名空间")
+    p.add_argument("--all", action="store_true", help="显示所有状态的 Release")
+    p.add_argument("-o", "--output", choices=["table", "json", "yaml"], help="输出格式")
+    p.add_argument("--filter", help="按名称过滤（支持正则）")
+    p.set_defaults(func=cmd_helm_list)
+
+    # helm-status
+    p = subparsers.add_parser("helm-status", parents=[common_parser], help="查看 Helm Release 状态")
+    p.add_argument("--cluster-id", dest="cluster_id", required=True, help="集群ID")
+    p.add_argument("--is-extranet", dest="is_extranet", action="store_true", help="是否使用外网访问")
+    p.add_argument("release", help="Release 名称")
+    p.add_argument("-n", "--namespace", help="命名空间")
+    p.add_argument("-o", "--output", choices=["table", "json", "yaml"], help="输出格式")
+    p.add_argument("--show-resources", dest="show_resources", action="store_true", help="显示关联的 K8s 资源")
+    p.set_defaults(func=cmd_helm_status)
 
     args = parser.parse_args()
 
